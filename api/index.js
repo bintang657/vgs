@@ -41,14 +41,14 @@ async function check(req, res, b) {
   const key = String(b.key || '').slice(0, 64), id = String(b.id || '').slice(0, 64);
   const l = await get('lic', key);
   let msg = '';
-  if (await db('HEXISTS', 'ip', ip)) msg = 'IP diblokir';
-  else if (!l) msg = 'Lisensi tidak ditemukan';
-  else if (l.ban) msg = 'Lisensi diblokir';
-  else if (l.exp && l.exp < Date.now()) msg = 'Lisensi kedaluwarsa';
+  if (await db('HEXISTS', 'ip', ip)) msg = 'Alamat IP Anda diblokir';
+  else if (!l) msg = 'Kode lisensi tidak terdaftar';
+  else if (l.ban) msg = 'Lisensi Anda diblokir';
+  else if (l.exp && l.exp < Date.now()) msg = 'Masa berlaku lisensi telah habis';
   else {
     const dev = Object.fromEntries(pairs(await db('HGETALL', 'dev:' + key))), old = dev[id];
-    if (!old && Object.keys(dev).length >= l.max) msg = 'Batas perangkat penuh';
-    else if (l.lockip && old && old.ip !== ip) msg = 'IP berbeda, minta admin reset';
+    if (!old && Object.keys(dev).length >= l.max) msg = 'Batas perangkat sudah tercapai';
+    else if (l.lockip && old && old.ip !== ip) msg = 'Alamat IP berubah. Hubungi admin.';
     else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + key, id, { ip, seen: Date.now() });
   }
   const p = Buffer.from(JSON.stringify({ ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
@@ -62,7 +62,7 @@ async function action(b) {
     const code = k || 'VGS-' + crypto.randomBytes(6).toString('hex').toUpperCase().match(/.{4}/g).join('-');
     const days = Math.max(0, Number(b.days) || 0);
     const ok = await db('HSETNX', 'lic', code, JSON.stringify({ name: String(b.name || ''), exp: days ? Date.now() + days * 864e5 : 0, max: Math.max(1, Number(b.max) || 1), lockip: !!b.lockip, ban: false, at: Date.now() }));
-    return ok ? '' : 'Kode sudah ada';
+    return ok ? '' : 'Kode lisensi sudah digunakan.';
   }
   if (b.a === 'banip' && ip) await put('ip', ip, Date.now());
   if (b.a === 'unbanip') await db('HDEL', 'ip', ip);
@@ -73,32 +73,65 @@ async function action(b) {
 }
 
 const hidden = o => Object.entries(o).map(([n, v]) => `<input type="hidden" name="${n}" value="${esc(v)}">`).join('');
-const btn = (a, label, f = {}) => `<form method="post" class="i"${a === 'del' ? ' onsubmit="return confirm(\'Hapus?\')"' : ''}>${hidden({ a, ...f })}<button>${label}</button></form> `;
+const btn = (a, label, f = {}, cls = '', ask = '') => `<form method="post"${ask ? ` onsubmit="return confirm('${ask}')"` : ''}>${hidden({ a, ...f })}<button class="${cls}">${label}</button></form>`;
+const copy = v => `<button type="button" class="ghost" data-copy="${esc(v)}">Salin</button>`;
+const field = (label, attr) => `<label>${label}<input ${attr}></label>`;
+const date = t => new Date(t).toLocaleDateString('id-ID', { timeZone: 'Asia/Jakarta', day: 'numeric', month: 'short', year: 'numeric' });
+const ago = t => { const s = Math.round((Date.now() - t) / 1000); return s < 90 ? 'Daring' : s < 3600 ? `${Math.round(s / 60)} menit lalu` : s < 86400 ? `${Math.round(s / 3600)} jam lalu` : date(t); };
 
 async function panel() {
   const banned = pairs(await db('HGETALL', 'ip')), ips = new Set(banned.map(x => x[0]));
   const lics = pairs(await db('HGETALL', 'lic')).sort((a, b) => b[1].at - a[1].at);
-  let list = banned.map(([ip]) => `<div class="c">IP diblokir: ${esc(ip)} ${btn('unbanip', 'Unban', { ip })}</div>`).join('');
+  let cards = '', active = 0, online = 0;
   for (const [k, l] of lics) {
     const dev = pairs(await db('HGETALL', 'dev:' + k));
-    const exp = l.exp ? 's/d ' + new Date(l.exp).toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' }) + ' WIB' : 'Permanen';
-    list += `<div class="c"><b>${esc(k)}</b> ${esc(l.name)}<br>${l.ban ? 'DIBLOKIR' : 'Aktif'} · ${exp} · ${dev.length}/${l.max} perangkat${l.lockip ? ' · kunci IP' : ''}<br>`;
-    for (const [id, v] of dev) list += `${esc(id)} · ${esc(v.ip)} · terlihat ${Math.round((Date.now() - v.seen) / 1000)} dtk lalu ${ips.has(v.ip) ? btn('unbanip', 'Unban IP', { ip: v.ip }) : btn('banip', 'Ban IP', { ip: v.ip })}<br>`;
-    list += btn('ban', l.ban ? 'Unban' : 'Ban', { k }) + btn('reset', 'Reset perangkat', { k }) + btn('del', 'Hapus', { k }) + '</div>';
+    const [state, cls] = l.ban ? ['Diblokir', 'bad'] : l.exp && l.exp < Date.now() ? ['Kedaluwarsa', 'warn'] : ['Aktif', 'good'];
+    if (state === 'Aktif') active++;
+    const rows = dev.map(([id, v]) => {
+      if (Date.now() - v.seen < 90000) online++;
+      return `<div class="row"><div><code>${esc(id)}</code><small>${esc(v.ip)} · ${ago(v.seen)}</small></div>${ips.has(v.ip) ? btn('unbanip', 'Buka blokir IP', { ip: v.ip }, 'ghost') : btn('banip', 'Blokir IP', { ip: v.ip }, 'ghost', 'Blokir alamat IP ini?')}</div>`;
+    }).join('');
+    cards += `<article class="card item" data-q="${esc((k + ' ' + l.name).toLowerCase())}">
+<div class="row"><div><code class="key">${esc(k)}</code><small>${esc(l.name || 'Tanpa nama')}</small></div><span class="tag ${cls}">${state}</span></div>
+<small>Berlaku: ${l.exp ? 'sampai ' + date(l.exp) : 'selamanya'} · Perangkat: ${dev.length}/${l.max}${l.lockip ? ' · IP terkunci' : ''}</small>${rows}
+<div class="acts">${copy(k)}${btn('ban', l.ban ? 'Buka blokir' : 'Blokir', { k }, 'ghost', l.ban ? '' : 'Blokir lisensi ini?')}${btn('reset', 'Reset perangkat', { k }, 'ghost', 'Reset semua perangkat?')}${btn('del', 'Hapus', { k }, 'ghost bad', 'Hapus lisensi ini secara permanen?')}</div></article>`;
   }
-  return `<form method="post" class="c">${hidden({ a: 'add' })}<input name="k" placeholder="Kode (kosong = otomatis)"> <input name="name" placeholder="Nama pembeli">
-<input name="days" type="number" placeholder="Hari (0 = permanen)"> <input name="max" type="number" value="1" title="Jumlah perangkat">
-<label><input type="checkbox" name="lockip"> Kunci IP</label> <button>Buat lisensi</button></form>
-<form method="post" class="c">${hidden({ a: 'banip' })}<input name="ip" placeholder="Alamat IP"> <button>Ban IP</button></form>
-<div id="list">${list}</div><div class="c">PUBLIC_KEY untuk License.java:<br><small>${(await keys()).pub}</small></div>${btn('logout', 'Keluar')}
-<script>setInterval(async()=>{if(document.hidden)return;const r=await fetch('/');const d=new DOMParser().parseFromString(await r.text(),'text/html').getElementById('list');if(d)list.innerHTML=d.innerHTML},30000)</script>`;
+  const stat = (n, t) => `<div class="card stat"><b>${n}</b><small>${t}</small></div>`;
+  const blocked = banned.map(([ip]) => `<div class="row"><code>${esc(ip)}</code>${btn('unbanip', 'Buka blokir', { ip }, 'ghost')}</div>`).join('');
+  return `<div id="stats" class="stats">${stat(lics.length, 'Total lisensi')}${stat(active, 'Aktif')}${stat(online, 'Perangkat daring')}${stat(banned.length, 'Alamat IP Anda diblokir')}</div>
+<h2>Buat lisensi</h2><form method="post" class="card grid">${hidden({ a: 'add' })}
+${field('Kode lisensi', 'name="k" maxlength="64" placeholder="Otomatis jika kosong"')}${field('Nama pelanggan', 'name="name" placeholder="Opsional"')}
+${field('Masa berlaku (hari)', 'name="days" type="number" min="0" value="30"')}${field('Batas perangkat', 'name="max" type="number" min="1" value="1"')}
+<small class="wide">Isi masa berlaku 0 untuk lisensi permanen.</small>
+<label class="check wide"><input type="checkbox" name="lockip"> Kunci ke alamat IP pertama</label><button class="wide">Buat lisensi</button></form>
+<h2>Daftar lisensi</h2><input id="q" type="search" placeholder="Cari kode atau nama pelanggan">
+<div id="list">${cards || '<p class="card">Belum ada lisensi.</p>'}</div>
+<h2>Pemblokiran IP</h2><form method="post" class="card inline">${hidden({ a: 'banip' })}<input name="ip" required placeholder="Alamat IP"><button>Blokir</button></form>
+<div id="ips">${blocked ? `<div class="card">${blocked}</div>` : ''}</div>
+<details class="card"><summary>Kunci publik aplikasi</summary><p><small>Tempel pada PUBLIC_KEY di License.java.</small></p><code>${(await keys()).pub}</code><p>${copy((await keys()).pub)}</p></details>
+${btn('logout', 'Keluar', {}, 'ghost')}
+<script>
+const filter=()=>document.querySelectorAll('.item').forEach(e=>e.hidden=!e.dataset.q.includes(q.value.trim().toLowerCase()));
+q.oninput=filter;
+document.addEventListener('click',async e=>{const b=e.target.closest('[data-copy]');if(!b)return;try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='Tersalin';}catch{b.textContent='Gagal menyalin';}setTimeout(()=>b.textContent='Salin',1500)});
+setInterval(async()=>{if(document.hidden)return;const d=new DOMParser().parseFromString(await(await fetch('/')).text(),'text/html');for(const id of ['stats','list','ips']){const n=d.getElementById(id);if(n)document.getElementById(id).innerHTML=n.innerHTML}filter()},30000);
+</script>`;
 }
 
-const page = body => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>VGS Admin</title>
-<style>body{background:#0b0c10;color:#eee;font:14px system-ui;max-width:720px;margin:auto;padding:14px}
-.c{background:#ffffff0d;border:1px solid #fff2;border-radius:16px;padding:12px;margin:10px 0;overflow-wrap:anywhere}
-input,button{font:inherit;border-radius:10px;border:1px solid #fff3;background:#16181f;color:#eee;padding:8px;margin:3px 0}
-button{background:#eee;color:#111}.i{display:inline}</style><h2>V Game Space · Lisensi</h2>${body}`;
+const page = body => `<!doctype html><html lang="id"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>V Game Space · Manajemen Lisensi</title>
+<style>*{box-sizing:border-box}body{margin:0 auto;max-width:680px;padding:20px 16px 40px;background:radial-gradient(circle at top,#22252e,#0a0b0e 60%) fixed #0a0b0e;color:#f2f3f5;font:15px/1.5 system-ui}
+h1{font-size:22px;margin:0}h2{font-size:16px;margin:28px 0 8px}small{display:block;color:#9aa0ab}code{font-size:13px;overflow-wrap:anywhere}.key{font-size:15px;font-weight:700}
+.card{background:#ffffff0b;border:1px solid #ffffff1f;border-radius:18px;padding:16px;margin:10px 0}
+.stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:16px}.stat{margin:0}.stat b{font-size:24px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.wide{grid-column:1/-1}label{display:block;font-size:13px;min-width:0}
+input,button{font:inherit;min-height:44px;border-radius:12px;border:1px solid #ffffff26;background:#14161c;color:inherit;padding:9px 12px}
+input{width:100%}label input{margin-top:4px}.check{display:flex;gap:8px;align-items:center}.check input{width:20px;min-height:20px;margin:0}
+button{background:#f2f3f5;color:#101116;font-weight:600;cursor:pointer}button:active{transform:scale(.97)}.ghost{background:#ffffff0d;color:#f2f3f5;font-size:13px}
+:focus-visible{outline:2px solid #fff;outline-offset:2px}.bad{color:#ff8f8f!important}.good{color:#86e3ab}.warn{color:#f5c772}
+.tag{font-size:12px;border:1px solid;border-radius:99px;padding:2px 10px;white-space:nowrap}
+.row{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:8px 0}.row>div{min-width:0}
+.acts{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.inline{display:flex;gap:8px}summary{cursor:pointer;font-weight:600}[hidden]{display:none!important}</style>
+<header><h1>V Game Space</h1><small>Manajemen lisensi</small></header>${body}`;
 
 module.exports = async (req, res) => {
   try {
@@ -114,13 +147,13 @@ module.exports = async (req, res) => {
     let err = '';
     if (b.a === 'login') {
       if (same(String(b.pw), PASS)) { const e = String(Date.now() + 864e5); cookie(e + '.' + hmac(e), 86400); inside = true; }
-      else { await new Promise(r => setTimeout(r, 2000)); err = 'Kata sandi salah'; }
+      else { await new Promise(r => setTimeout(r, 2000)); err = 'Kata sandi tidak sesuai.'; }
     } else if (inside && b.a === 'logout') { cookie('', 0); inside = false; }
     else if (inside && b.a) err = await action(b);
 
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
-    res.send(page(`<p>${esc(err)}</p>` + (inside ? await panel() : `<form method="post" class="c">${hidden({ a: 'login' })}<input type="password" name="pw" placeholder="Kata sandi admin"> <button>Masuk</button></form>`)));
+    res.send(page((err ? `<p class="card bad" role="alert">${esc(err)}</p>` : '') + (inside ? await panel() : `<form method="post" class="card grid">${hidden({ a: 'login' })}<label class="wide">Kata sandi admin<input type="password" name="pw" required autocomplete="current-password"></label><button class="wide">Masuk</button></form>`)));
   } catch (e) {
     console.error(e);
     res.status(500).send('Server error, cek Logs di Vercel.');

@@ -29,6 +29,10 @@ const hmac = s => crypto.createHmac('sha256', PASS).update(s).digest('hex');
 const same = (a, b) => crypto.timingSafeEqual(Buffer.from(hmac(a)), Buffer.from(hmac(b)));
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 
+// Kode acak VGS-XXXX-XXXX-XXXX, tanpa karakter yang mirip (0/O, 1/I/L)
+const ABC = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const newCode = () => 'VGS' + Array.from({ length: 3 }, () => '-' + Array.from({ length: 4 }, () => ABC[crypto.randomInt(ABC.length)]).join('')).join('');
+
 async function form(req) {
   if (req.body && typeof req.body === 'object') return req.body;
   let s = typeof req.body === 'string' ? req.body : '';
@@ -39,17 +43,18 @@ async function form(req) {
 async function check(req, res, b) {
   const ip = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const key = String(b.key || '').slice(0, 64), id = String(b.id || '').slice(0, 64);
-  const l = await get('lic', key);
+  const code = key.trim().toUpperCase();
+  const l = await get('lic', code);
   let msg = '';
   if (await db('HEXISTS', 'ip', ip)) msg = 'Alamat IP Anda diblokir';
   else if (!l) msg = 'Kode lisensi tidak terdaftar';
   else if (l.ban) msg = 'Lisensi Anda diblokir';
   else if (l.exp && l.exp < Date.now()) msg = 'Masa berlaku lisensi telah habis';
   else {
-    const dev = Object.fromEntries(pairs(await db('HGETALL', 'dev:' + key))), old = dev[id];
+    const dev = Object.fromEntries(pairs(await db('HGETALL', 'dev:' + code))), old = dev[id];
     if (!old && Object.keys(dev).length >= l.max) msg = 'Batas perangkat sudah tercapai';
     else if (l.lockip && old && old.ip !== ip) msg = 'Alamat IP berubah. Hubungi admin.';
-    else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + key, id, { ip, seen: Date.now() });
+    else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + code, id, { ip, seen: Date.now() });
   }
   const p = Buffer.from(JSON.stringify({ ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
   const { pem } = await keys();
@@ -59,7 +64,8 @@ async function check(req, res, b) {
 async function action(b) {
   const k = String(b.k || '').trim().slice(0, 64), ip = String(b.ip || '').trim();
   if (b.a === 'add') {
-    const code = k || 'VGS-' + crypto.randomBytes(6).toString('hex').toUpperCase().match(/.{4}/g).join('-');
+    const own = k.toUpperCase().replace(/[^A-Z0-9-]/g, '').replace(/^VGS-?/, '');
+    const code = own ? 'VGS-' + own : newCode();
     const days = Math.max(0, Number(b.days) || 0);
     const ok = await db('HSETNX', 'lic', code, JSON.stringify({ name: String(b.name || ''), exp: days ? Date.now() + days * 864e5 : 0, max: Math.max(1, Number(b.max) || 1), lockip: !!b.lockip, ban: false, at: Date.now() }));
     return ok ? '' : 'Kode lisensi sudah digunakan.';
@@ -100,7 +106,7 @@ async function panel() {
   const blocked = banned.map(([ip]) => `<div class="row"><code>${esc(ip)}</code>${btn('unbanip', 'Buka blokir', { ip }, 'ghost')}</div>`).join('');
   return `<div id="stats" class="stats">${stat(lics.length, 'Total lisensi')}${stat(active, 'Aktif')}${stat(online, 'Perangkat daring')}${stat(banned.length, 'Alamat IP Anda diblokir')}</div>
 <h2>Buat lisensi</h2><form method="post" class="card grid">${hidden({ a: 'add' })}
-${field('Kode lisensi', 'name="k" maxlength="64" placeholder="Otomatis jika kosong"')}${field('Nama pelanggan', 'name="name" placeholder="Opsional"')}
+${field('Kode khusus (opsional)', 'name="k" maxlength="40" placeholder="Acak otomatis: VGS-…"')}${field('Nama pelanggan', 'name="name" placeholder="Opsional"')}
 ${field('Masa berlaku (hari)', 'name="days" type="number" min="0" value="30"')}${field('Batas perangkat', 'name="max" type="number" min="1" value="1"')}
 <small class="wide">Isi masa berlaku 0 untuk lisensi permanen.</small>
 <label class="check wide"><input type="checkbox" name="lockip"> Kunci ke alamat IP pertama</label><button class="wide">Buat lisensi</button></form>

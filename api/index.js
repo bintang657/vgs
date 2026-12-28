@@ -14,6 +14,9 @@ const pairs = a => Array.from({ length: (a || []).length / 2 }, (_, i) => [a[i *
 const get = async (h, f) => JSON.parse(await db('HGET', h, f));
 const put = (h, f, v) => db('HSET', h, f, JSON.stringify(v));
 
+// Skrip Redis: perangkat lama selalu disimpan, perangkat baru hanya jika masih ada tempat
+const REGISTER = "if redis.call('HEXISTS',KEYS[1],ARGV[1])==0 and redis.call('HLEN',KEYS[1])>=tonumber(ARGV[3]) then return 0 end redis.call('HSET',KEYS[1],ARGV[1],ARGV[2]) return 1";
+
 async function keys() {
   let [pem, upd] = await db('MGET', 'priv', 'upd');
   if (!pem) {
@@ -54,7 +57,11 @@ async function check(req, res, b) {
     const dev = Object.fromEntries(pairs(await db('HGETALL', 'dev:' + code))), old = dev[id];
     if (!old && Object.keys(dev).length >= l.max) msg = 'Batas perangkat sudah tercapai';
     else if (l.lockip && old && old.ip !== ip) msg = 'Alamat IP berubah. Hubungi admin.';
-    else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + code, id, { ip, seen: Date.now() });
+    else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) {
+      // Cek batas dan simpan dalam satu langkah, agar HP yang mendaftar bersamaan tidak melewati batas
+      const saved = await db('EVAL', REGISTER, 1, 'dev:' + code, id, JSON.stringify({ ip, seen: Date.now() }), Number(l.max) || 1);
+      if (!saved) msg = 'Batas perangkat sudah tercapai';
+    }
   }
   const { pem, upd } = await keys();
   const p = Buffer.from(JSON.stringify({ u: upd, ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
@@ -182,7 +189,12 @@ module.exports = async (req, res) => {
     const cookie = (v, age) => res.setHeader('Set-Cookie', `s=${v}; Max-Age=${age}; Path=/; HttpOnly; Secure; SameSite=Strict`);
     let err = '';
     if (b.a === 'login') {
-      if (same(String(b.pw), PASS)) { const e = String(Date.now() + 864e5); cookie(e + '.' + hmac(e), 86400); inside = true; }
+      // Maksimal 5 percobaan gagal per IP tiap 15 menit. Dihitung sebelum sandi dicek agar permintaan serentak ikut terbatas
+      const who = 'fail:' + String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      const tries = await db('INCR', who);
+      if (tries === 1) await db('EXPIRE', who, 900);
+      if (tries > 5) err = 'Terlalu banyak percobaan. Coba lagi 15 menit lagi.';
+      else if (same(String(b.pw), PASS)) { await db('DEL', who); const e = String(Date.now() + 864e5); cookie(e + '.' + hmac(e), 86400); inside = true; }
       else { await new Promise(r => setTimeout(r, 2000)); err = 'Kata sandi tidak sesuai.'; }
     } else if (inside && b.a === 'logout') { cookie('', 0); inside = false; }
     else if (inside && b.a) err = await action(b);

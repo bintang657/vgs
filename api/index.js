@@ -40,15 +40,6 @@ async function form(req) {
   return Object.fromEntries(new URLSearchParams(s));
 }
 
-// File inject diambil dari repo GitHub PRIVAT; token hanya ada di server
-const gh = async (path, accept = 'application/vnd.github+json') => {
-  const r = await fetch(`https://api.github.com/repos/${process.env.GH_REPO}/${path}`, { headers: { Authorization: 'Bearer ' + process.env.GH_TOKEN, Accept: accept, 'User-Agent': 'vgs' } });
-  if (!r.ok) throw new Error('GitHub ' + r.status);
-  return r.json();
-};
-const injectPath = p => /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+\//.test(p) && !p.split('/').includes('..');
-const listFiles = async () => (await gh('git/trees/HEAD?recursive=1')).tree.filter(f => f.type === 'blob' && injectPath(f.path)).map(({ path, sha, size }) => ({ path, sha, size }));
-
 async function check(req, res, b) {
   const ip = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const key = String(b.key || '').slice(0, 64), id = String(b.id || '').slice(0, 64);
@@ -65,16 +56,8 @@ async function check(req, res, b) {
     else if (l.lockip && old && old.ip !== ip) msg = 'Alamat IP berubah. Hubungi admin.';
     else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + code, id, { ip, seen: Date.now() });
   }
-  if (b.file) {
-    const f = String(b.file);
-    if (msg || !injectPath(f)) return res.status(403).end();
-    const info = await gh('contents/' + f.split('/').map(encodeURIComponent).join('/'), 'application/vnd.github.object+json');
-    res.setHeader('Location', info.download_url);
-    return res.status(302).end();
-  }
-  const files = b.files && !msg ? await listFiles() : undefined;
   const { pem, upd } = await keys();
-  const p = Buffer.from(JSON.stringify({ u: upd, ok: !msg, msg, files, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
+  const p = Buffer.from(JSON.stringify({ u: upd, ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
   res.json({ p: p.toString('base64'), s: crypto.sign('sha256', p, pem).toString('base64') });
 }
 

@@ -15,14 +15,14 @@ const get = async (h, f) => JSON.parse(await db('HGET', h, f));
 const put = (h, f, v) => db('HSET', h, f, JSON.stringify(v));
 
 async function keys() {
-  let pem = await db('GET', 'priv');
+  let [pem, upd] = await db('MGET', 'priv', 'upd');
   if (!pem) {
     const k = crypto.generateKeyPairSync('rsa', { modulusLength: 2048, privateKeyEncoding: { type: 'pkcs8', format: 'pem' }, publicKeyEncoding: { type: 'spki', format: 'pem' } });
     await db('SET', 'priv', k.privateKey, 'NX');
     pem = await db('GET', 'priv');
   }
   const pub = crypto.createPublicKey(pem).export({ type: 'spki', format: 'der' }).toString('base64');
-  return { pem, pub };
+  return { pem, pub, upd: upd ? JSON.parse(upd) : null };
 }
 
 const hmac = s => crypto.createHmac('sha256', PASS).update(s).digest('hex');
@@ -56,9 +56,29 @@ async function check(req, res, b) {
     else if (l.lockip && old && old.ip !== ip) msg = 'Alamat IP berubah. Hubungi admin.';
     else if (!old || old.ip !== ip || Date.now() - old.seen > 60000) await put('dev:' + code, id, { ip, seen: Date.now() });
   }
-  const p = Buffer.from(JSON.stringify({ ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
-  const { pem } = await keys();
+  const { pem, upd } = await keys();
+  const p = Buffer.from(JSON.stringify({ u: upd, ok: !msg, msg, nonce: String(b.nonce || ''), key, id, exp: l ? l.exp : 0 }));
   res.json({ p: p.toString('base64'), s: crypto.sign('sha256', p, pem).toString('base64') });
+}
+
+// Unduh APK sekali untuk menghitung ukuran dan SHA-256 yang dicocokkan aplikasi
+async function publish(b) {
+  const code = Number(b.code), name = String(b.vname || '').trim().slice(0, 20), url = String(b.url || '').trim();
+  if (!Number.isInteger(code) || code < 1 || !name || !url.startsWith('https://')) return 'Isi kode versi, nama versi, dan tautan HTTPS.';
+  const sha = crypto.createHash('sha256');
+  let size = 0, head = '';
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return 'Tautan APK tidak bisa diunduh (HTTP ' + r.status + ').';
+    for await (const c of r.body) {
+      if (!head) head = Buffer.from(c).toString('latin1', 0, 2);
+      if ((size += c.length) > 1e8) return 'APK lebih dari 100 MB.';
+      sha.update(c);
+    }
+  } catch { return 'Gagal mengunduh APK dari tautan tersebut.'; }
+  if (head !== 'PK') return 'Tautan itu bukan file APK. Pakai tautan unduh langsung.';
+  await db('SET', 'upd', JSON.stringify({ code, name, url, size, sha: sha.digest('hex'), notes: String(b.notes || '').slice(0, 500), force: !!b.force }));
+  return '';
 }
 
 async function action(b) {
@@ -70,6 +90,8 @@ async function action(b) {
     const ok = await db('HSETNX', 'lic', code, JSON.stringify({ name: String(b.name || ''), exp: days ? Date.now() + days * 864e5 : 0, max: Math.max(1, Number(b.max) || 1), lockip: !!b.lockip, ban: false, at: Date.now() }));
     return ok ? '' : 'Kode lisensi sudah digunakan.';
   }
+  if (b.a === 'publish') return publish(b);
+  if (b.a === 'unpublish') await db('DEL', 'upd');
   if (b.a === 'banip' && ip) await put('ip', ip, Date.now());
   if (b.a === 'unbanip') await db('HDEL', 'ip', ip);
   if (b.a === 'reset' || b.a === 'del') await db('DEL', 'dev:' + k);
@@ -102,9 +124,10 @@ async function panel() {
 <small>Berlaku: ${l.exp ? 'sampai ' + date(l.exp) : 'selamanya'} · Perangkat: ${dev.length}/${l.max}${l.lockip ? ' · IP terkunci' : ''}</small>${rows}
 <div class="acts">${copy(k)}${btn('ban', l.ban ? 'Buka blokir' : 'Blokir', { k }, 'ghost', l.ban ? '' : 'Blokir lisensi ini?')}${btn('reset', 'Reset perangkat', { k }, 'ghost', 'Reset semua perangkat?')}${btn('del', 'Hapus', { k }, 'ghost bad', 'Hapus lisensi ini secara permanen?')}</div></article>`;
   }
+  const { pub, upd } = await keys();
   const stat = (n, t) => `<div class="card stat"><b>${n}</b><small>${t}</small></div>`;
   const blocked = banned.map(([ip]) => `<div class="row"><code>${esc(ip)}</code>${btn('unbanip', 'Buka blokir', { ip }, 'ghost')}</div>`).join('');
-  return `<div id="stats" class="stats">${stat(lics.length, 'Total lisensi')}${stat(active, 'Aktif')}${stat(online, 'Perangkat daring')}${stat(banned.length, 'Alamat IP Anda diblokir')}</div>
+  return `<div id="stats" class="stats">${stat(lics.length, 'Total lisensi')}${stat(active, 'Aktif')}${stat(online, 'Perangkat daring')}${stat(banned.length, 'IP diblokir')}</div>
 <h2>Buat lisensi</h2><form method="post" class="card grid">${hidden({ a: 'add' })}
 ${field('Kode khusus (opsional)', 'name="k" maxlength="40" placeholder="Acak otomatis: VGS-…"')}${field('Nama pelanggan', 'name="name" placeholder="Opsional"')}
 ${field('Masa berlaku (hari)', 'name="days" type="number" min="0" value="30"')}${field('Batas perangkat', 'name="max" type="number" min="1" value="1"')}
@@ -114,7 +137,14 @@ ${field('Masa berlaku (hari)', 'name="days" type="number" min="0" value="30"')}$
 <div id="list">${cards || '<p class="card">Belum ada lisensi.</p>'}</div>
 <h2>Pemblokiran IP</h2><form method="post" class="card inline">${hidden({ a: 'banip' })}<input name="ip" required placeholder="Alamat IP"><button>Blokir</button></form>
 <div id="ips">${blocked ? `<div class="card">${blocked}</div>` : ''}</div>
-<details class="card"><summary>Kunci publik aplikasi</summary><p><small>Tempel pada PUBLIC_KEY di License.java.</small></p><code>${(await keys()).pub}</code><p>${copy((await keys()).pub)}</p></details>
+<h2>Update aplikasi</h2>
+<div class="card">${upd ? `<div class="row"><div><b>Versi ${esc(upd.name)} (${upd.code})</b><small>${(upd.size / 1048576).toFixed(1)} MB${upd.force ? ' · Wajib' : ''}</small></div>${btn('unpublish', 'Tarik', {}, 'ghost bad', 'Tarik update ini?')}</div>` : '<small>Belum ada update yang dirilis.</small>'}</div>
+<form method="post" class="card grid">${hidden({ a: 'publish' })}
+${field('Kode versi (versionCode)', 'name="code" type="number" min="1" required')}${field('Nama versi', 'name="vname" required placeholder="1.03"')}
+<div class="wide">${field('Tautan unduh langsung APK', 'name="url" type="url" required placeholder="https://github.com/…/releases/download/…/app.apk"')}</div>
+<div class="wide">${field('Catatan (opsional)', 'name="notes" maxlength="500"')}</div>
+<label class="check wide"><input type="checkbox" name="force"> Wajib update</label><button class="wide">Rilis update</button></form>
+<details class="card"><summary>Kunci publik aplikasi</summary><p><small>Tempel pada PUBLIC_KEY di License.java.</small></p><code>${pub}</code><p>${copy(pub)}</p></details>
 ${btn('logout', 'Keluar', {}, 'ghost')}
 <script>
 const filter=()=>document.querySelectorAll('.item').forEach(e=>e.hidden=!e.dataset.q.includes(q.value.trim().toLowerCase()));

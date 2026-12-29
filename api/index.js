@@ -48,14 +48,21 @@ async function check(req, res, b) {
   const ip = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const key = String(b.key || '').slice(0, 64), id = String(b.id || '').slice(0, 64);
   const code = key.trim().toUpperCase();
-  const l = await get('lic', code);
+  // Hash sertifikat tanda tangan APK resmi (lihat SECURITY.md di folder utama proyek).
+  // Kosong = pengecekan ini dilewati (aman dipakai sebelum nilainya diisi).
+  const expectSig = String(process.env.APP_SIG_SHA256 || '').trim().toLowerCase();
+  const sigOk = !expectSig || same(String(b.sig || '').trim().toLowerCase(), expectSig);
+  const l = sigOk ? await get('lic', code) : null;
   if (!l) {
     const who = 'bad:' + ip, n = await db('INCR', who);
     if (n === 1) await db('EXPIRE', who, 900);
     if (n > 60) return res.status(429).end();
   }
   let msg = '';
-  if (await db('HEXISTS', 'ip', ip)) msg = 'Alamat IP Anda diblokir';
+  // Pesan disamakan dengan "kode tidak terdaftar" (bukan pesan khusus) supaya orang yang
+  // membongkar APK kloningan tidak langsung tahu bagian mana yang menolaknya.
+  if (!sigOk) msg = 'Kode lisensi tidak terdaftar';
+  else if (await db('HEXISTS', 'ip', ip)) msg = 'Alamat IP Anda diblokir';
   else if (!l) msg = 'Kode lisensi tidak terdaftar';
   else if (l.ban) msg = 'Lisensi Anda diblokir';
   else if (l.exp && l.exp < Date.now()) msg = 'Masa berlaku lisensi telah habis';

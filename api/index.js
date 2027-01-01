@@ -45,7 +45,9 @@ async function form(req) {
 }
 
 async function check(req, res, b) {
-  const ip = String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  // Hanya x-forwarded-for: dijamin di-set Vercel (IP asli pengunjung) dan tidak bisa
+  // dipalsukan dari luar, sedangkan x-real-ip bisa dikirim siapa saja
+  const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
   const key = String(b.key || '').slice(0, 64), id = String(b.id || '').slice(0, 64);
   const code = key.trim().toUpperCase();
   // Hash sertifikat tanda tangan APK resmi (lihat SECURITY.md di folder utama proyek).
@@ -189,7 +191,9 @@ async function action(b) {
     const l = await get('lic', k);
     if (!l) return { err: 'Lisensi tidak ditemukan.' };
     const days = String(b.days || '').trim();
-    const next = { ...l, name: String(b.name || '').slice(0, 60), max: Math.max(1, Math.floor(Number(b.max)) || 1), lockip: !!b.lockip };
+    const max = String(b.max || '').trim(); // kosong = batas HP tidak diubah
+    const next = { ...l, name: String(b.name || '').slice(0, 60), lockip: !!b.lockip };
+    if (max !== '') next.max = Math.max(1, Math.floor(Number(max)) || 1);
     if (days !== '') next.exp = Number(days) > 0 ? Date.now() + Math.min(Number(days), 36500) * 864e5 : 0;
     await put('lic', k, next);
     return { ok: 'Lisensi diperbarui.' };
@@ -342,7 +346,7 @@ module.exports = async (req, res) => {
     let err = '';
     if (b.a === 'login') {
       // Maksimal 5 percobaan gagal per IP tiap 15 menit. Dihitung sebelum sandi dicek agar permintaan serentak ikut terbatas
-      const who = 'fail:' + String(req.headers['x-real-ip'] || req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+      const who = 'fail:' + String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
       const tries = await db('INCR', who);
       if (tries === 1) await db('EXPIRE', who, 900);
       if (tries > 5) err = 'Terlalu banyak percobaan. Coba lagi 15 menit lagi.';
